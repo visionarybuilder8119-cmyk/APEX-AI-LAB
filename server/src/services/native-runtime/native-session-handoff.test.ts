@@ -1,7 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { sql } from "drizzle-orm";
+import { agents, applyPendingMigrations, companies, createDb, issueComments, issues } from "@paperclipai/db";
 import { MODEL_HIDDEN_RUN_ID_KEYS, withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
-import { renderNativeSessionHandoff } from "./native-session-handoff.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { buildNativeSessionHandoff, renderNativeSessionHandoff } from "./native-session-handoff.js";
 
 const modelFacingHistorySources = [
   "../../../../packages/shared/src/types/execution-continuation.ts",
@@ -76,5 +80,52 @@ describe("renderNativeSessionHandoff", () => {
       expect.objectContaining({ id: "c-peer", author: "other_agent", authorAgentId: "agent-peer", body: "PEER NOTE" }),
       expect.objectContaining({ id: "c-own", author: "agent", authorAgentId: "agent-self", body: "OWN REPLY" }),
     ]));
+  });
+});
+
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("handoff history encoding", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-native-handoff-");
+    db = createDb(database.connectionString);
+  });
+  afterAll(async () => database?.cleanup());
+
+  it("excerpts long multibyte history by character on a SQL_ASCII database", async () => {
+    // Embedded clusters created without an explicit encoding are SQL_ASCII. There, left()/right()
+    // count bytes, so a server-side excerpt splits a UTF-8 character and the read fails.
+    await db.execute(sql.raw("CREATE DATABASE legacy_ascii TEMPLATE template0 ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'"));
+    const url = new URL(database.connectionString);
+    url.pathname = "/legacy_ascii";
+    await applyPendingMigrations(url.toString());
+    const ascii = createDb(url.toString());
+    const textIssueId = randomUUID();
+    await ascii.insert(companies).values({ id: companyId, name: "Handoff", issuePrefix: "HAND" });
+    await ascii.insert(agents).values({ id: agentId, companyId, name: "Dickens", role: "general", adapterType: "paperclip_runner" });
+    await ascii.insert(issues).values({ id: textIssueId, companyId, title: "Encoding", status: "in_progress", assigneeAgentId: agentId });
+    // 2,899 ASCII bytes put the first byte of an em dash at byte 2,900, and the last em dash
+    // straddles the final 900 bytes, so both byte cuts would split a character.
+    const body = "a".repeat(2_899) + "\u2014".repeat(1_200) + "z".repeat(899);
+    await ascii.insert(issueComments).values({ companyId, issueId: textIssueId, body, authorUserId: "user", createdAt: new Date(1_000) });
+    const result = await buildNativeSessionHandoff({ db: ascii, companyId, issueId: textIssueId, agentId, before: new Date(20_000) });
+    const packet = JSON.parse(result!.split("\n").at(-1)!);
+    const entry = packet.entries.find((item: { kind: string }) => item.kind === "original_request");
+    expect(entry.body).toBe(`${body.slice(0, 2_900)}\n[content omitted]\n${body.slice(-900)}`);
+    expect(entry.truncated).toBe(true);
+  }, 120_000);
+
+  it("skips the handoff instead of failing run setup on an invalid UTF-8 history row", async () => {
+    const encodingError = Object.assign(new Error("Failed query"), {
+      cause: Object.assign(new Error('invalid byte sequence for encoding "UTF8": 0xe2 0x0a 0x5b'), { code: "22021" }),
+    });
+    const select = vi.spyOn(db, "select").mockImplementation(() => { throw encodingError; });
+    try {
+      await expect(buildNativeSessionHandoff({ db, companyId, issueId, agentId, before: new Date(20_000) })).resolves.toBeNull();
+      select.mockImplementation(() => { throw new Error("connection reset"); });
+      await expect(buildNativeSessionHandoff({ db, companyId, issueId, agentId, before: new Date(20_000) })).rejects.toThrow("connection reset");
+    } finally { select.mockRestore(); }
   });
 });
