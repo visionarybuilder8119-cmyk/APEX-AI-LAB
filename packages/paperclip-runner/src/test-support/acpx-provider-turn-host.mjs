@@ -1,15 +1,36 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { AcpxRuntimeHost as Base } from "./acpx-blocked-output-host.mjs";
 
 const root = () => process.env.PAPERCLIP_TEST_OUTPUT_ROOT;
 const script = () => JSON.parse(readFileSync(join(root(), "script.json"), "utf8"));
+const TRANSIENT_RENAME_ERRORS = new Set(["EPERM", "EBUSY", "EACCES"]);
+const renameAtomically = (from, to) => {
+  let deadline;
+  for (;;) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = error && typeof error === "object" ? error.code : undefined;
+      if (!TRANSIENT_RENAME_ERRORS.has(code)) throw error;
+      deadline ??= Date.now() + 50;
+      if (Date.now() >= deadline) throw error;
+    }
+  }
+};
 const note = (key, value) => {
   const path = join(root(), "observed.json");
+  const tempPath = `${path}.tmp`;
   const observed = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
   observed[key] = value;
-  writeFileSync(path, JSON.stringify(observed));
+  try {
+    writeFileSync(tempPath, JSON.stringify(observed));
+    renameAtomically(tempPath, path);
+  } finally {
+    rmSync(tempPath, { force: true });
+  }
 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const gate = async (name) => { while (!existsSync(join(root(), name))) await sleep(5); };
