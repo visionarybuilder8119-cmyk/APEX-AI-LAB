@@ -58,7 +58,7 @@ describe("acpx-provider-turn-host observed output", () => {
 
     let running = true;
     const exitPromise = new Promise<{ code: number | null }>((resolve) => {
-      child.once("exit", (code) => {
+      child.once("close", (code) => {
         running = false;
         resolve({ code });
       });
